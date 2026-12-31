@@ -54,7 +54,8 @@ local function withLifecycle(fn)
       return { verify = function(b) return b end }
     elseif rel == "backends/spotify.lua" or rel == "backends/applemusic.lua" then
       return fakeBackend
-    elseif rel == "pill.lua" or rel == "images.lua" or rel == "rightclick.lua" then
+    elseif rel == "pill.lua" or rel == "images.lua" or rel == "rightclick.lua"
+      or rel == "nowplaying.lua" then
       return {}
     end
     return savedDofile(path)
@@ -117,5 +118,19 @@ t.test("init: stop suppresses an update completion and scheduled reload", functi
     spoon:stop()
     h.timers[1].callback()
     t.eq(h.reloaded(), 0)
+  end)
+end)
+
+t.test("init: Now Playing options default to on and reach the menubar", function()
+  withLifecycle(function(spoon, h)
+    spoon:start()
+    t.eq(h.menus[1].hideArtworkForNowPlaying, true)
+    t.eq(h.menus[1].stayBesideNowPlaying, true)
+    spoon:stop()
+    spoon.hideArtworkForNowPlaying = false
+    spoon.stayBesideNowPlaying = false
+    spoon:start()
+    t.eq(h.menus[2].hideArtworkForNowPlaying, false)
+    t.eq(h.menus[2].stayBesideNowPlaying, false)
   end)
 end)

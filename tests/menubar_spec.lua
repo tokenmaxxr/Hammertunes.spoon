@@ -19,9 +19,15 @@ t.test("menubar: truncate handles nil as empty string", function()
   t.eq(T.truncate(nil, 5), "")
 end)
 
+local ORIGINAL_KEY = "NSStatusItem Preferred Position hammertunes"
+local POSITION_KEY = ORIGINAL_KEY .. "_now_playing"
+
 -- Exercise the eventtap registered by start(), including its subscription and
 -- event-consumption contract, without depending on native status-item tracking.
-local function withGestures(fn)
+-- `settings` seeds the persisted store; `opts` holds the options passed to start().
+local function withGestures(fn, settings, opts)
+  settings, opts = settings or {}, opts or {}
+  local nowPlaying = opts.nowPlaying or { visible = false }
   local savedHs = hs
   local timers, calls, tooltips = {}, {}, {}
   local now, mouse, watcher = 0, { x = 150, y = 10 }, nil
@@ -36,8 +42,8 @@ local function withGestures(fn)
     timers[#timers + 1] = timer
     return timer
   end
-  local menu = { dismissals = 0 }
-  function menu:_frame() return { x = 100, y = 980, w = 100, h = 20 } end
+  local menu = { dismissals = 0, created = 0, x = 100 }
+  function menu:_frame() return { x = self.x, y = 980, w = 100, h = 20 } end
   function menu:setTitle() end
   function menu:setTooltip() end
   function menu:setClickCallback(callback) self.click = callback end
@@ -48,10 +54,16 @@ local function withGestures(fn)
   function menu:delete() end
   hs = {
     logger = savedHs.logger,
-    menubar = { new = function() return menu end },
+    menubar = { new = function(_, name)
+      menu.name = name
+      menu.created = menu.created + 1
+      return not menu.unavailable and menu or nil
+    end },
+    settings = { get = function(k) return settings[k] end,
+      set = function(k, v) settings[k] = v end },
     screen = { primaryScreen = function()
       return { fullFrame = function() return { h = 1000 } end }
-    end },
+    end, find = function(frame) return frame.x < 0 and "left" or "primary" end },
     geometry = function(value)
       return setmetatable(value, { __index = { inside = function(point, frame)
         return point.x >= frame.x and point.x < frame.x + frame.w
@@ -85,6 +97,7 @@ local function withGestures(fn)
     },
     eventtap = {
       event = { types = types },
+      checkMouseButtons = function() return { left = menu.dragging } end,
       keyStroke = function(_, key)
         t.eq(key, "escape")
         menu.dismissals = menu.dismissals + 1
@@ -121,6 +134,16 @@ local function withGestures(fn)
       end },
       rightclick = { build = function(ctx) menuContext = ctx; return {} end,
         selectEntries = function() return { owned = {}, play = {} } end },
+      hideArtworkForNowPlaying = opts.hideArtwork,
+      stayBesideNowPlaying = opts.stayBeside,
+      nowPlaying = { state = function()
+        nowPlaying.reads = (nowPlaying.reads or 0) + 1
+        if nowPlaying.visible == nil then return nil end
+        -- Tests give the edge facing the pill; the module reports the whole frame.
+        local right = nowPlaying.right
+        return { visible = nowPlaying.visible,
+          frame = right and { x = right - 20, y = 0, w = 20, h = 20 } }
+      end },
       api = {
         appName = "Test player",
         getState = function(force)
@@ -132,7 +155,7 @@ local function withGestures(fn)
         end,
         getPlaylists = noop, getRecentlyPlayed = noop, getUri = noop,
         getName = function() return state.contextName end,
-        getLiked = noop, refresh = noop, refreshLiked = noop,
+        getLiked = function() return state.liked end, refresh = noop, refreshLiked = noop,
         refreshPlaylists = noop, refreshRecentlyPlayed = noop,
         start = function(callback) notify = callback end, stop = noop,
         getPosition = function() return 10 end,
@@ -144,7 +167,7 @@ local function withGestures(fn)
       },
     })
     local harness = { calls = calls, stop = subject.stop, state = state,
-      menu = menu,
+      menu = menu, nowPlaying = nowPlaying,
       renders = function() return renderCount end, timers = timers,
       reads = function() return stateReads end,
       notify = function(force) notify(force) end,
@@ -333,6 +356,206 @@ t.test("menubar: reserve pending cover space and hold width only during running 
     t.eq(h.pill().text, "♪")
     t.eq(h.pill().opts.holdWidth, nil)
     t.eq(h.pill().opts.reserveLeadingImage, false)
+  end)
+end)
+
+t.test("menubar: artwork yields to the macOS Now Playing item and returns with it gone", function()
+  withGestures(function(h)
+    h.state.artUrl = "https://example.test/cover.jpg"
+    h.state.liked = true
+    h.nowPlaying.visible = true
+    h.advance(1)
+    t.eq(h.pill().opts.reserveLeadingImage, false)
+    t.eq(h.pill().opts.leadingImage, nil)
+    t.eq(h.pill().opts.likedOverlay, true, "the heart does not depend on the cover")
+    h.nowPlaying.visible = nil -- a failed read keeps the last known answer
+    h.advance(1)
+    t.eq(h.pill().opts.reserveLeadingImage, false)
+    h.nowPlaying.visible = false
+    h.advance(1)
+    t.eq(h.pill().opts.reserveLeadingImage, true)
+  end)
+end)
+
+t.test("menubar: the pill keeps its width while a press is held", function()
+  withGestures(function(h)
+    h.state.artUrl = "https://example.test/cover.jpg"
+    h.advance(1)
+    h.event("leftMouseDown", 150)
+    h.nowPlaying.visible = true
+    h.advance(2)
+    t.eq(h.pill().opts.reserveLeadingImage, true)
+    h.event("leftMouseUp", 150)
+    h.advance(1)
+    t.eq(h.pill().opts.reserveLeadingImage, false)
+  end)
+end)
+
+t.test("menubar: the pill starts at the far left unless the user has placed it", function()
+  local settings = {}
+  withGestures(function() end, settings)
+  t.eq(settings["HS" .. POSITION_KEY], 10000)
+  for key, name in pairs({ [ORIGINAL_KEY] = "hammertunes", [POSITION_KEY] = "hammertunes_now_playing" }) do
+    settings = { ["HS" .. key] = 391 }
+    withGestures(function(h)
+      t.eq(h.menu.name, name)
+      h.nowPlaying.visible, h.nowPlaying.right = true, 20
+      h.advance(3)
+      t.eq(h.menu.created, 1)
+    end, settings)
+    t.eq(settings["HS" .. key], 391)
+  end
+end)
+
+t.test("menubar: a dragged position survives a crash that left a stale copy", function()
+  local settings = { [POSITION_KEY] = 420, ["HS" .. POSITION_KEY] = 10000 }
+  withGestures(function() end, settings)
+  t.eq(settings["HS" .. POSITION_KEY], 420)
+end)
+
+t.test("menubar: artwork can stay while the pill still moves", function()
+  withGestures(function(h)
+    h.state.artUrl = "https://example.test/cover.jpg"
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.advance(1)
+    t.eq(h.pill().opts.reserveLeadingImage, true)
+    t.eq(h.menu.created, 2)
+  end, nil, { hideArtwork = false })
+end)
+
+t.test("menubar: the pill can keep its own place while artwork still hides", function()
+  local settings = {}
+  withGestures(function(h)
+    h.state.artUrl = "https://example.test/cover.jpg"
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.advance(3)
+    t.eq(h.pill().opts.reserveLeadingImage, false)
+    t.eq(h.menu.created, 1)
+    t.eq(h.menu.name, "hammertunes")
+  end, settings, { stayBeside = false })
+  t.eq(settings["HS" .. POSITION_KEY], nil)
+end)
+
+t.test("menubar: opting out keeps a position dragged under the new name", function()
+  withGestures(function(h)
+    t.eq(h.menu.name, "hammertunes_now_playing")
+  end, { ["HS" .. POSITION_KEY] = 391 }, { stayBeside = false })
+end)
+
+t.test("menubar: the menubar is not read with both Now Playing options off", function()
+  withGestures(function(h)
+    h.advance(3)
+    t.eq(h.nowPlaying.reads, nil)
+  end, nil, { hideArtwork = false, stayBeside = false })
+end)
+
+t.test("menubar: the pill waits for the menubar layout before moving", function()
+  withGestures(function(h)
+    t.eq(h.menu.created, 1, "frames are not settled right after creation")
+    t.eq(h.pill().opts.reserveLeadingImage, false)
+    h.advance(1)
+    t.eq(h.menu.created, 2)
+  end, nil, { nowPlaying = { visible = true, right = 60 } })
+end)
+
+t.test("menubar: the pill moves back when an item separates it from Now Playing", function()
+  withGestures(function(h)
+    h.nowPlaying.visible, h.nowPlaying.right = true, 92
+    h.advance(2)
+    t.eq(h.menu.created, 1, "already adjacent")
+    h.nowPlaying.right = 60
+    h.advance(1)
+    t.eq(h.menu.created, 2)
+    t.eq(h.pill().text, "⏸\u{2002}Song")
+    h.advance(10)
+    t.eq(h.menu.created, 4, "an immovable neighbor must not cause endless moves")
+    h.nowPlaying.right = 92
+    h.advance(1)
+    h.nowPlaying.right = 60
+    h.advance(1)
+    t.eq(h.menu.created, 5)
+  end)
+end)
+
+t.test("menubar: a ⌘-drag is never interrupted and its position wins", function()
+  local settings = {}
+  withGestures(function(h)
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.state.artUrl = "https://example.test/cover.jpg"
+    h.menu.dragging = true
+    h.advance(3)
+    t.eq(h.menu.created, 1)
+    t.eq(h.pill().opts.reserveLeadingImage, true, "no resize mid-drag")
+    h.menu.dragging = false
+    settings[POSITION_KEY] = 420
+    h.advance(3)
+    t.eq(h.menu.created, 1)
+  end, settings)
+end)
+
+t.test("menubar: the pill does not move during a press or toward another screen", function()
+  withGestures(function(h)
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.event("leftMouseDown", 150)
+    h.advance(3)
+    t.eq(h.menu.created, 1)
+    h.nowPlaying.right = -400
+    h.event("leftMouseUp", 150)
+    h.advance(3)
+    t.eq(h.menu.created, 1)
+  end)
+end)
+
+t.test("menubar: a press or failed read does not renew the tries to move", function()
+  withGestures(function(h)
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.advance(5)
+    t.eq(h.menu.created, 4)
+    h.nowPlaying.visible = nil
+    h.advance(1)
+    h.nowPlaying.visible = true
+    h.event("leftMouseDown", 150)
+    h.advance(2)
+    h.event("leftMouseUp", 150)
+    h.advance(5)
+    t.eq(h.menu.created, 4)
+  end)
+end)
+
+t.test("menubar: a queued click still maps to the pill it landed on", function()
+  withGestures(function(h)
+    h.state.artUrl = "https://example.test/cover.jpg"
+    h.advance(0.9)
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.event("leftMouseDown", 150)
+    h.event("leftMouseUp", 150)
+    h.advance(0.15) -- the tick lands inside the double-click window
+    t.eq(h.menu.created, 1)
+    t.eq(h.pill().opts.reserveLeadingImage, true)
+    h.advance(1)
+    t.eq(h.calls, { { "playpause" } })
+    t.eq(h.menu.created, 2)
+    t.eq(h.pill().opts.reserveLeadingImage, false)
+  end)
+end)
+
+t.test("menubar: a move that cannot recreate the pill is retried", function()
+  withGestures(function(h)
+    h.nowPlaying.visible, h.nowPlaying.right = true, 60
+    h.menu.unavailable = true
+    h.advance(2)
+    local renders = h.renders()
+    h.menu.unavailable = false
+    h.advance(1)
+    t.eq(h.renders(), renders + 1)
+  end)
+end)
+
+t.test("menubar: a liked track without a cover still shows the heart", function()
+  withGestures(function(h)
+    h.state.liked = true
+    h.advance(1)
+    t.eq(h.pill().opts.likedOverlay, true)
   end)
 end)
 

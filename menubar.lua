@@ -1,11 +1,13 @@
 local module = {}
 local log = hs.logger.new("hammertunes", "info")
 -- Collaborators are injected by init.lua via module.start{ pill=..., api=...,
--- images=..., rightclick=... } so this file carries no require() path
+-- images=..., rightclick=..., nowPlaying=... } so this file carries no require() path
 -- assumptions. Declared here as upvalues the closures below close over.
--- pill.lua draws the pill image; rightclick.lua builds the right-click menu.
+-- pill.lua draws the pill image; rightclick.lua builds the right-click menu;
+-- nowplaying.lua detects the Now Playing item macOS shows.
 local pillRenderer = nil
 local rightclick = nil
+local nowPlaying = nil
 
 local MAX_TRACK = 15
 local MAX_ARTIST = 18
@@ -27,6 +29,21 @@ local HOLD_THRESHOLD_SEC = 1
 -- synchronous in most backends, so keep this loose enough to stay responsive
 -- without backing up.
 local SEEK_THROTTLE_SEC = 0.1
+-- macOS 27 remembers a slot per autosave name and ignores saved positions for
+-- names it already knows, so the original name can never move beside the Now
+-- Playing item. It stays in use for pills the user placed under it, and for
+-- those that opted out of moving.
+local AUTOSAVE_NAME = "hammertunes_now_playing"
+local ORIGINAL_AUTOSAVE_NAME = "hammertunes"
+-- macOS's saved position for an item, measured from the right of the screen.
+-- Hammerspoon keeps a copy under an "HS" prefix and restores it on creation.
+local POSITION_KEY = "NSStatusItem Preferred Position "
+-- Past every other item, so the pill lands beside the Now Playing item. Any other
+-- saved value means the user placed the pill, and it stays where they put it.
+local FAR_LEFT = 10000
+-- Neighbors sit about 8 points apart; a wider gap means an item is between them.
+local MAX_NEIGHBOR_GAP = 16
+local MAX_MOVE_TRIES = 3
 local PILL_OPTS = {
   radius = 6,
   padX = 8,
@@ -38,6 +55,10 @@ local PILL_OPTS = {
 -- hideContext(uri) returns truthy, the pill collapses to a neutral "♪" for that
 -- context. Nil by default — most setups never need it.
 local hideContext = nil
+
+-- Independent options for reacting to the macOS Now Playing item; see init.lua.
+local hideArtwork = true
+local stayBeside = true
 
 local menu = nil
 local pill = nil
@@ -62,6 +83,10 @@ local mouseDownWatcher = nil
 local lastPlaying = false
 local lastShuffle = false
 local lastRunning = false
+-- True while macOS shows its own Now Playing item, which makes our cover redundant.
+local artHidden = false
+-- Attempts to move back beside that item since the pill was last next to it.
+local moveTries = 0
 -- True while a right-click menu is up (see showRightClickMenu). pendingSeekRatio
 -- holds a reopen request from a right-click that landed while the menu was open:
 -- a number (0..1) or false (reopen, no seek ratio); nil means no reopen pending.
@@ -134,7 +159,7 @@ local function truncate(s, max)
   return s:sub(1, cut - 1) .. "…"
 end
 
-local render
+local render, onClick
 -- ensureArt fetches or loads cover art and caches the resulting hs.image.
 -- Pass artUrl (http URL) for streaming art or artPath (local file path) for
 -- library tracks. Exactly one should be non-nil; both nil is a no-op.
@@ -147,6 +172,7 @@ local function ensureArt(artUrl, artPath)
 end
 
 local function setPill(text, progress, subtitle, artUrl, artPath, liked, holdWidth, force)
+  if artHidden then artUrl, artPath = nil, nil end
   local art = ensureArt(artUrl, artPath)
   local artKey = artUrl or artPath
   pill.update(text, {
@@ -157,10 +183,76 @@ local function setPill(text, progress, subtitle, artUrl, artPath, liked, holdWid
     leadingImageKey = art and artKey or nil,
     reserveLeadingImage = artKey ~= nil,
     holdWidth = holdWidth,
-    likedOverlay = liked == true and artKey ~= nil,
+    likedOverlay = liked == true,
     -- Heart accent comes from the active backend (Spotify green / Apple Music red).
     likedColor = api and api.likedColor or nil,
   })
+end
+
+local function savedPosition(name)
+  return hs.settings.get(POSITION_KEY .. name) or hs.settings.get("HS" .. POSITION_KEY .. name)
+end
+
+-- Returns the autosave name to use and whether the pill follows the Now Playing
+-- item. A position the user chose wins over following.
+local function placement()
+  if savedPosition(ORIGINAL_AUTOSAVE_NAME) then return ORIGINAL_AUTOSAVE_NAME, false end
+  local saved = savedPosition(AUTOSAVE_NAME)
+  if saved and saved ~= FAR_LEFT then return AUTOSAVE_NAME, false end
+  if stayBeside then return AUTOSAVE_NAME, true end
+  return ORIGINAL_AUTOSAVE_NAME, false
+end
+
+local function createMenu()
+  local name, follows = placement()
+  -- Hammerspoon's copy replaces macOS's on creation, and is stale after a crash:
+  -- bring it up to date first, or a pill the user dragged would lose its place.
+  local position = follows and FAR_LEFT or savedPosition(name)
+  if position then hs.settings.set("HS" .. POSITION_KEY .. name, position) end
+  -- autosaveName lets macOS remember this pill's position (⌘-drag) across reloads.
+  menu = hs.menubar.new(true, name)
+  if not menu then
+    log.e("hs.menubar.new() returned nil - cannot create menubar item")
+    return false
+  end
+  menu:setTitle("")
+  menu:setClickCallback(function() onClick() end)
+  pill = pillRenderer.new(menu, PILL_OPTS, { progressSteps = PILL_PROGRESS_STEPS })
+  return true
+end
+
+-- Items added after the pill can land between it and the Now Playing item. Only
+-- recreating the pill moves it, so give up after a few tries per separation.
+-- `state` is nil when it is unknown, which must not renew those tries.
+local function moveBeside(state)
+  local frame = menuFrame()
+  if not frame or not state then return end
+  if not state.visible then moveTries = 0 return end
+  local neighbor = state.frame
+  -- With several displays the two can be on different ones, where no move helps.
+  if not neighbor or hs.screen.find(neighbor) ~= hs.screen.find(frame) then return end
+  if frame.x - (neighbor.x + neighbor.w) <= MAX_NEIGHBOR_GAP then moveTries = 0 return end
+  if moveTries >= MAX_MOVE_TRIES or not select(2, placement()) then return end
+  moveTries = moveTries + 1
+  menu:delete()
+  createMenu()
+end
+
+-- Resizing or recreating the pill now would shift it under a press, an open menu,
+-- or a queued click or seek that maps its position to the pill. The physical
+-- button covers a ⌘-drag, which bypasses our gesture tracking.
+local function pillBusy()
+  return leftPressed or menuOpen or next(deferred) ~= nil
+    or hs.eventtap.checkMouseButtons().left
+end
+
+-- Returns the Now Playing state, or nil when it is unknown or the pill must stay put.
+local function updateNowPlaying()
+  if pillBusy() or not (hideArtwork or stayBeside) then return end
+  local state = nowPlaying.state()
+  if not state then return end
+  artHidden = hideArtwork and state.visible
+  return state
 end
 
 local function hideTooltip()
@@ -483,7 +575,7 @@ local function showRightClickMenu(seekRatio)
   until not reopen
 end
 
-local function onClick(location)
+onClick = function(location)
   -- Player not running: the pill is just "♪" and transport clicks would hit a
   -- dead app, so a click opens the small menu (Open player / Switch to the
   -- other backend) instead. Deferred past this callback like the right-click
@@ -516,6 +608,7 @@ module.start = function(deps)
   deps = deps or {}
   pillRenderer = deps.pill
   rightclick = deps.rightclick
+  nowPlaying = deps.nowPlaying
   api = deps.api
   local images = deps.images
   -- render is assigned at module load time, so it's safe to hand over directly.
@@ -538,21 +631,22 @@ module.start = function(deps)
     transform = function(img) return images.scaleTo(img, MENU_ICON_SIZE) end,
   })
   hideContext = deps.hideContext
+  hideArtwork = deps.hideArtworkForNowPlaying ~= false
+  stayBeside = deps.stayBesideNowPlaying ~= false
   switchLabel = deps.switchLabel
   switchBackend = deps.switchBackend
   updateAvailable = deps.updateAvailable
   updateNow = deps.update
-  -- autosaveName lets macOS remember this pill's position (⌘-drag) across reloads.
-  menu = hs.menubar.new(true, "hammertunes")
-  if not menu then
-    log.e("hs.menubar.new() returned nil — cannot create menubar item")
-    return
-  end
-  menu:setTitle("")
-  menu:setClickCallback(function() onClick() end)
-  pill = pillRenderer.new(menu, PILL_OPTS, { progressSteps = PILL_PROGRESS_STEPS })
+  if not createMenu() then return end
+  -- Positions are not settled until the first tick, so only the cover matters here.
+  updateNowPlaying()
   render()
-  timer = hs.timer.doEvery(1, renderCurrent):start()
+  timer = hs.timer.doEvery(1, function()
+    -- A move that could not recreate the pill leaves none; keep trying.
+    if not menu and not createMenu() then return end
+    moveBeside(updateNowPlaying())
+    renderCurrent()
+  end):start()
   hoverTimer = hs.timer.doEvery(0.1, function()
     if currentGeneration == generation and menu then updateTooltip() end
   end)
@@ -683,7 +777,7 @@ module.stop = function()
   pendingActionRender = nil
   lastTooltip, lastTrack, lastArtist, lastTrackId = nil, nil, nil, nil
   lastDurMs, holdFired, lastSeekTime, lastPlaying = 0, false, 0, false
-  leftPressed = false
+  leftPressed, artHidden, moveTries = false, false, 0
   gestureSnapshot = nil
   scrubState, scrubReadAt = nil, nil
   lastState = {}

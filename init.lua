@@ -21,7 +21,7 @@ local obj = {}
 obj.__index = obj
 
 obj.name = "Hammertunes"
-obj.version = "0.1.6"
+obj.version = "0.1.7"
 obj.author = "tokenmaxxr"
 obj.homepage = "https://github.com/tokenmaxxr/Hammertunes.spoon"
 obj.license = "MIT - https://opensource.org/licenses/MIT"
@@ -41,6 +41,12 @@ obj.hideContext = nil
 -- clicked. It never pulls without that click. Set false before :start() to
 -- disable the check entirely. See also `make update`.
 obj.checkForUpdates = true
+
+-- macOS 27.3+ can show its own Now Playing item in the menubar. While it is up,
+-- the pill leaves out its cover art, and it stays next to that item unless the
+-- user ⌘-drags it elsewhere. Set either to false before :start() to turn it off.
+obj.hideArtworkForNowPlaying = true
+obj.stayBesideNowPlaying = true
 
 obj._menubar = nil
 obj._pill = nil
@@ -244,9 +250,12 @@ function obj:start(opts)
   self._menubar.start({
     pill = self._pill,
     images = load(self, "images.lua"),
+    nowPlaying = load(self, "nowplaying.lua"),
     rightclick = load(self, "rightclick.lua"),
     api = backend(self),
     hideContext = self.hideContext,
+    hideArtworkForNowPlaying = self.hideArtworkForNowPlaying,
+    stayBesideNowPlaying = self.stayBesideNowPlaying,
     switchLabel = DISPLAY_NAMES[other],
     switchBackend = function()
       defer(0, function() self:switchBackend(other) end, session)

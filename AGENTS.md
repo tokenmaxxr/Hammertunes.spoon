@@ -12,6 +12,8 @@ require a separate runtime.
 - `backends/spotify.lua` and `backends/applemusic.lua` implement that contract.
 - `pill.lua`, `menubar.lua`, and `rightclick.lua` own the menubar UI, click
   gestures, and menu actions.
+- `nowplaying.lua` detects the macOS Now Playing item that replaces the pill's
+  artwork.
 - `backends/progress.lua` and `backends/pollinterval.lua` hold shared logic.
 - `tests/` contains the Lua test suite and Hammerspoon stubs.
 

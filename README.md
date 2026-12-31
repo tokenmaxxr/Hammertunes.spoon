@@ -1,19 +1,15 @@
 # Hammertunes.spoon
 
-<p align="center">
-  <img src="docs/hammertime.jpg" alt="MC Hammer - Stop! Hammer Time!" width="400"><br>
-  <em>Stop! Hammertunes.</em>
-</p>
-
-A [Hammerspoon](https://www.hammerspoon.org/) menubar pill that shows what's
-playing, with artwork, a progress bar, and playback controls.
-
-**Spotify** is well tested. **Apple Music** support is in beta, with only basic
-functionality tested so far.
+Control Spotify and Apple Music from the macOS menu bar, with album artwork,
+track progress, playback controls, and scrubbing. Built for
+[Hammerspoon](https://www.hammerspoon.org/).
 
 <p align="center">
   <img src="docs/pill.png" alt="The Hammertunes pill in the macOS menubar with its right-click menu open, showing playback controls, shuffle, like, and playlist options" width="720">
 </p>
+
+**Spotify** is well tested. **Apple Music** support is in beta, with only basic
+functionality tested so far.
 
 ## Install
 
@@ -65,6 +61,30 @@ You can [switch players from the menu](#switching-players) later.
 The pill shows cover art, artist, and song title. Its background fills from left
 to right as the song plays. **⏸** means playing, **▶** means paused, and **♥**
 marks a liked/favorite track (Spotify green or Apple Music red).
+
+macOS 27.3 and later can show its own Now Playing item in the menu bar. While
+that item is visible, the pill leaves out the cover art so it doesn't appear
+twice, and stays next to it.
+
+Both are on by default. To turn either off, set it before `:start()`:
+
+```lua
+spoon.Hammertunes.hideArtworkForNowPlaying = false  -- always show cover art
+spoon.Hammertunes.stayBesideNowPlaying = false      -- don't move the pill
+```
+
+Once you ⌘-drag the pill, it keeps that position and no longer follows the Now
+Playing item. To undo that, run this in the Hammerspoon Console:
+
+```lua
+spoon.Hammertunes:stop()
+for _, key in ipairs({ "hammertunes", "hammertunes_now_playing" }) do
+  key = "NSStatusItem Preferred Position " .. key
+  hs.settings.clear(key)
+  hs.settings.clear("HS" .. key)
+end
+spoon.Hammertunes:start()
+```
 
 Hover for the full track, artist, album, and available playlist information.
 When nothing is playing, the pill becomes **♪**; clicking it opens a menu to
@@ -226,3 +246,8 @@ make test
 ## License
 
 MIT - see [LICENSE](LICENSE).
+
+<p align="center">
+  <img src="docs/hammertime.jpg" alt="MC Hammer - Stop! Hammer Time!" width="400"><br>
+  <em>Stop! Hammertunes.</em>
+</p>

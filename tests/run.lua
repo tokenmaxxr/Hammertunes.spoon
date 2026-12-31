@@ -17,5 +17,6 @@ require("menubar_spec")
 require("pill_spec")
 require("rightclick_spec")
 require("images_spec")
+require("nowplaying_spec")
 
 os.exit(t.report())
